@@ -19,6 +19,8 @@
 
 namespace __sanitizer {
 
+struct DyldImageCopies;
+
 struct MemoryMappingLayoutData {
   int current_image;
   u32 current_magic;
@@ -28,6 +30,11 @@ struct MemoryMappingLayoutData {
   int current_load_cmd_count;
   const char *current_load_cmd_addr;
   bool current_instrumented;
+  // Both are taken when the walk reaches an image: another thread may unload it
+  // right after, and dyld's indexes move with every unload.
+  uptr current_slide;
+  const char* current_name;
+  DyldImageCopies* copies;
 };
 
 template <typename VersionType>
