@@ -132,12 +132,26 @@ void MemoryMappedSegment::AddAddressRanges(LoadedModule *module) {
   } while (--data_->nsects);
 }
 
+// Any thread may unload an image while it is being walked, and dyld keeps no
+// lock for the caller. What the walk reads of an image is therefore copied
+// first, by a call that fails on memory that is gone instead of faulting.
+struct DyldImageCopies {
+  InternalMmapVector<char> header;  // the mach header and its load commands
+  InternalMmapVector<char> path;
+  InternalMmapVector<const mach_header*> walked;
+};
+
 MemoryMappingLayout::MemoryMappingLayout(bool cache_enabled) {
+  data_.copies = new (MmapOrDie(sizeof(DyldImageCopies), "DyldImageCopies"))
+      DyldImageCopies();
+  data_.copies->path.resize(kMaxPathLength);
   Reset();
   VerifyMemoryMapping(this);
 }
 
 MemoryMappingLayout::~MemoryMappingLayout() {
+  data_.copies->~DyldImageCopies();
+  UnmapOrDie(data_.copies, sizeof(DyldImageCopies));
 }
 
 bool MemoryMappingLayout::Error() const {
@@ -159,12 +173,12 @@ bool MemoryMappingLayout::Error() const {
 // _dyld_get_image_vmaddr_slide() to get the actual addresses at runtime.
 
 void MemoryMappingLayout::Reset() {
-  // Count down from the top.
-  // TODO(glider): as per man 3 dyld, iterating over the headers with
-  // _dyld_image_count is thread-unsafe. We need to register callbacks for
-  // adding and removing images which will invalidate the MemoryMappingLayout
-  // state.
+  // Count down from the top: an image unloaded during the walk moves the ones
+  // after it down, so none that stays loaded is missed. See ReadImage().
   data_.current_image = _dyld_image_count();
+  data_.current_slide = 0;
+  data_.current_name = "";
+  data_.copies->walked.clear();
   data_.current_load_cmd_count = -1;
   data_.current_load_cmd_addr = 0;
   data_.current_magic = 0;
@@ -320,12 +334,7 @@ static bool NextSegmentLoad(MemoryMappedSegment *segment,
       return false;
     }
 
-    uptr base_virt_addr;
-    if (layout_data->current_image == kDyldImageIdx)
-      base_virt_addr = (uptr)_dyld_get_image_slide(get_dyld_hdr());
-    else
-      base_virt_addr =
-          (uptr)_dyld_get_image_vmaddr_slide(layout_data->current_image);
+    const uptr base_virt_addr = layout_data->current_slide;
 
     segment->start = sc->vmaddr + base_virt_addr;
     segment->end = segment->start + sc->vmsize;
@@ -349,10 +358,8 @@ static bool NextSegmentLoad(MemoryMappedSegment *segment,
                           ? sc->vmaddr
                           : sc->fileoff;
     if (segment->filename) {
-      const char *src = (layout_data->current_image == kDyldImageIdx)
-                            ? kDyldPath
-                            : _dyld_get_image_name(layout_data->current_image);
-      internal_strncpy(segment->filename, src, segment->filename_size);
+      internal_strncpy(segment->filename, layout_data->current_name,
+                       segment->filename_size);
       segment->filename[segment->filename_size - 1] = 0;
     }
     segment->arch = layout_data->current_arch;
@@ -445,19 +452,143 @@ static bool IsModuleInstrumented(const load_command *first_lc,
   return false;
 }
 
+// Returns false when the memory is not mapped.
+static bool CopyIfMapped(void* to, const void* from, uptr size) {
+  vm_size_t copied = 0;
+  return vm_read_overwrite(mach_task_self(), (vm_address_t)from, size,
+                           (vm_address_t)to, &copied) == KERN_SUCCESS &&
+         copied == size;
+}
+
+// Copies page by page, as the length of the string is not known in advance.
+static bool CopyPathIfMapped(char* to, uptr capacity, const char* from) {
+  const uptr page = GetPageSizeCached();
+  for (uptr done = 0; done + 1 < capacity;) {
+    const uptr chunk =
+        Min(page - (uptr)(from + done) % page, capacity - 1 - done);
+    if (!CopyIfMapped(to + done, from + done, chunk))
+      return false;
+    if (internal_memchr(to + done, 0, chunk))
+      return true;
+    done += chunk;
+  }
+  to[capacity - 1] = 0;
+  return true;
+}
+
+template <u32 kLCSegment, typename SegmentCommand>
+static bool IsTextSegment(const load_command* lc, uptr* vmaddr) {
+  if (lc->cmd != kLCSegment || lc->cmdsize < sizeof(SegmentCommand))
+    return false;
+  const SegmentCommand* sc = (const SegmentCommand*)lc;
+  if (internal_strcmp(sc->segname, "__TEXT") != 0)
+    return false;
+  *vmaddr = sc->vmaddr;
+  return true;
+}
+
+// Zero for what is not a Mach-O header.
+static uptr HeaderBytes(u32 magic) {
+#  ifdef MH_MAGIC_64
+  if (magic == MH_MAGIC_64)
+    return sizeof(mach_header_64);
+#  endif
+  return magic == MH_MAGIC ? sizeof(mach_header) : 0;
+}
+
+// Also checks that every load command stays within the image.
+static bool FindTextAddress(const mach_header* hdr, uptr* vmaddr) {
+  const char* next = (const char*)hdr + HeaderBytes(hdr->magic);
+  uptr left = hdr->sizeofcmds;
+  bool found = false;
+  for (u32 command = 0; command < hdr->ncmds; ++command) {
+    const load_command* lc = (const load_command*)next;
+    if (left < sizeof(load_command) || lc->cmdsize < sizeof(load_command) ||
+        lc->cmdsize > left)
+      return false;
+#  ifdef MH_MAGIC_64
+    found |= IsTextSegment<LC_SEGMENT_64, segment_command_64>(lc, vmaddr);
+#  endif
+    found |= IsTextSegment<LC_SEGMENT, segment_command>(lc, vmaddr);
+    next += lc->cmdsize;
+    left -= lc->cmdsize;
+  }
+  return found;
+}
+
+// Copies the header, the load commands and the path of an image.
+static const mach_header* CopyImage(DyldImageCopies* copies,
+                                    const mach_header* image,
+                                    const char* path) {
+  mach_header start;
+  if (!CopyIfMapped(&start, image, sizeof(start)) || !HeaderBytes(start.magic))
+    return nullptr;
+  constexpr u32 kMaxLoadCommandBytes = 1 << 24;
+  if (start.sizeofcmds > kMaxLoadCommandBytes)
+    return nullptr;
+
+  const uptr size = HeaderBytes(start.magic) + start.sizeofcmds;
+  copies->header.resize(size);
+  if (!CopyIfMapped(copies->header.data(), image, size) ||
+      !CopyPathIfMapped(copies->path.data(), copies->path.size(), path))
+    return nullptr;
+  return (const mach_header*)copies->header.data();
+}
+
+// Returns the image at `index`, safe to read until the next call, or null when
+// there is none: no such index, an image already walked (unloads move images
+// down to indexes that are still ahead) or one unloaded while it was copied.
+static const mach_header* ReadImage(DyldImageCopies* copies, int index,
+                                    const char** name, uptr* slide) {
+  const mach_header* image = _dyld_get_image_header(index);
+  const char* path = _dyld_get_image_name(index);
+  if (!image || !path)
+    return nullptr;
+  for (uptr i = 0; i < copies->walked.size(); ++i)
+    if (copies->walked[i] == image)
+      return nullptr;
+
+  // An image of the shared cache is never unloaded and needs no copy.
+  size_t cache_size = 0;
+  const uptr cache = (uptr)_dyld_get_shared_cache_range(&cache_size);
+  const mach_header* readable = image;
+  *name = path;
+  if (!cache || (uptr)image - cache >= cache_size) {
+    readable = CopyImage(copies, image, path);
+    // Still the same image at the same index, so the copies are its own.
+    if (!readable || _dyld_get_image_header(index) != image ||
+        _dyld_get_image_name(index) != path)
+      return nullptr;
+    *name = copies->path.data();
+  }
+
+  uptr text_address = 0;
+  if (!FindTextAddress(readable, &text_address))
+    return nullptr;
+  copies->walked.push_back(image);
+  *slide = (uptr)image - text_address;
+  return readable;
+}
+
 const ImageHeader *MemoryMappingLayout::CurrentImageHeader() {
-  const mach_header *hdr = (data_.current_image == kDyldImageIdx)
-                                ? get_dyld_hdr()
-                                : _dyld_get_image_header(data_.current_image);
-  return (const ImageHeader *)hdr;
+  if (data_.current_image == kDyldImageIdx) {
+    const mach_header* hdr = get_dyld_hdr();  // dyld is never unloaded
+    data_.current_slide = (uptr)_dyld_get_image_slide(hdr);
+    data_.current_name = kDyldPath;
+    return (const ImageHeader*)hdr;
+  }
+  return (const ImageHeader*)ReadImage(data_.copies, data_.current_image,
+                                       &data_.current_name,
+                                       &data_.current_slide);
 }
 
 bool MemoryMappingLayout::Next(MemoryMappedSegment *segment) {
   for (; data_.current_image >= kDyldImageIdx; data_.current_image--) {
-    const mach_header *hdr = (const mach_header *)CurrentImageHeader();
-    if (!hdr) continue;
     if (data_.current_load_cmd_count < 0) {
       // Set up for this image;
+      const mach_header* hdr = (const mach_header*)CurrentImageHeader();
+      if (!hdr)
+        continue;
       data_.current_load_cmd_count = hdr->ncmds;
       data_.current_magic = hdr->magic;
       data_.current_filetype = hdr->filetype;
@@ -475,6 +606,7 @@ bool MemoryMappingLayout::Next(MemoryMappedSegment *segment) {
           break;
         }
         default: {
+          data_.current_load_cmd_count = -1;
           continue;
         }
       }
