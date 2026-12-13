@@ -204,6 +204,10 @@ if (LIBCXX_SUPPORTS_SHARED_LIBRARY)
   # Link against libc++abi
   if (LIBCXX_STATICALLY_LINK_ABI_IN_SHARED_LIBRARY)
     target_link_libraries(cxx_shared PRIVATE libcxx-abi-shared-objects)
+    if (APPLE)
+      # The guard's ThreadSanitizer hooks (libcxxabi/src/cxa_guard.cpp) are found at run time.
+      target_link_libraries(cxx_shared PRIVATE "-Wl,-U,___tsan_acquire" "-Wl,-U,___tsan_release")
+    endif()
   else()
     target_link_libraries(cxx_shared PUBLIC libcxx-abi-shared)
   endif()

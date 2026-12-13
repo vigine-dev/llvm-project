@@ -32,15 +32,38 @@ using guard_type = uint32_t;
 using guard_type = uint64_t;
 #endif
 
+#if defined(__APPLE__) && !__has_feature(thread_sanitizer)
+// ThreadSanitizer on Darwin intercepts the guard only in the system libc++abi; this copy lives
+// in our own libc++, so it tells a ThreadSanitizer runtime loaded in the process about the guard
+// itself. The hooks are weak and looked up at run time: without the runtime they are null.
+extern "C" void guard_tsan_acquire(void*) __asm__("___tsan_acquire") __attribute__((weak_import));
+extern "C" void guard_tsan_release(void*) __asm__("___tsan_release") __attribute__((weak_import));
+static void announce_guard_acquired(void* guard_object) {
+  if (&guard_tsan_acquire != nullptr)
+    guard_tsan_acquire(guard_object);
+}
+static void announce_guard_released(void* guard_object) {
+  if (&guard_tsan_release != nullptr)
+    guard_tsan_release(guard_object);
+}
+#else
+static void announce_guard_acquired(void*) {}
+static void announce_guard_released(void*) {}
+#endif
+
 extern "C"
 {
 _LIBCXXABI_FUNC_VIS int __cxa_guard_acquire(guard_type* raw_guard_object) {
   SelectedImplementation imp(raw_guard_object);
-  return static_cast<int>(imp.cxa_guard_acquire());
+  const int must_initialise = static_cast<int>(imp.cxa_guard_acquire());
+  if (must_initialise == 0)
+    announce_guard_acquired(raw_guard_object);
+  return must_initialise;
 }
 
 _LIBCXXABI_FUNC_VIS void __cxa_guard_release(guard_type *raw_guard_object) {
   SelectedImplementation imp(raw_guard_object);
+  announce_guard_released(raw_guard_object);
   imp.cxa_guard_release();
 }
 
