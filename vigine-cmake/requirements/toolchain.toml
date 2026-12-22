@@ -17,3 +17,8 @@ source = "the lead, 22.12.2026: found 16.12.2026 on Windows, a local destroyed a
 id = "REQ_LLVM_x86_001"
 text = "When a function that takes stack memory dynamically is compiled for Windows x64, every catch and cleanup block of it shall move its stack pointer only in its prologue and its epilogue, so that the unwind codes tell its frame at each of its calls and an exception thrown from inside the block finds its handler."
 source = "the lead, 22.12.2026: a throw from inside a catch ended the program with 0xC0000005, and under the address sanitizer, which takes its frame so, with 0xC0000409"
+
+[[requirement]]
+id = "REQ_LLVM_asan_003"
+text = "While a handler of an exception runs in a program built by our toolchain on Windows with AddressSanitizer, the sanitizer shall take the object of the exception for living, though the function that threw it was left, and the program shall behave as the same program built without the sanitizer."
+source = "the lead, 22.12.2026: found on Windows, a handler that read the exception of a function it called was told as stack-use-after-return"
