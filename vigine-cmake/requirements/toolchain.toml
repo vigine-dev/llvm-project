@@ -1,0 +1,4 @@
+[[requirement]]
+id = "REQ_LLVM_lld_001"
+text = "When a function carries a sanitizer prefix before an alt-entry symbol, ld64.lld shall start its unwind entry, in __eh_frame and in the compact unwind, at that symbol, so that an exception thrown in the function is caught by its own handlers."
+source = "the lead, 16.12.2026: a program built with the address and function sanitizers did not catch its own exception on macOS; its frame started 8 bytes before the function"
