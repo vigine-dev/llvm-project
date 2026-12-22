@@ -2,3 +2,13 @@
 id = "REQ_LLVM_lld_001"
 text = "When a function carries a sanitizer prefix before an alt-entry symbol, ld64.lld shall start its unwind entry, in __eh_frame and in the compact unwind, at that symbol, so that an exception thrown in the function is caught by its own handlers."
 source = "the lead, 16.12.2026: a program built with the address and function sanitizers did not catch its own exception on macOS; its frame started 8 bytes before the function"
+
+[[requirement]]
+id = "REQ_LLVM_asan_001"
+text = "When a program built by our toolchain on Windows with AddressSanitizer throws from inside a catch block, it shall behave as the same program built without the sanitizer."
+source = "the lead, 22.12.2026: found 14.12.2026 on Windows, a throw from inside a catch ended the program with 0xC0000409"
+
+[[requirement]]
+id = "REQ_LLVM_asan_002"
+text = "When a program built by our toolchain on Windows with AddressSanitizer returns from inside a catch block, it shall destroy its locals while their frame lives and behave as the same program built without the sanitizer."
+source = "the lead, 22.12.2026: found 16.12.2026 on Windows, a local destroyed after such a return was told as stack-use-after-return"
